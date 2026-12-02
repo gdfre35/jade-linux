@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Project Jade MMO
+GenericName=MMORPG
+Comment=MMORPG dark fantasy (Wine + DXVK)
+Exec=@APP_DIR@/jade play
+Icon=@APP_DIR@/icon.png
+Terminal=false
+Categories=Game;RolePlaying;
+Keywords=jade;mmo;rpg;dark fantasy;
+StartupNotify=true
+StartupWMClass=Project Jade MMO.exe

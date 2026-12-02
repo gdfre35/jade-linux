@@ -1,0 +1,15 @@
+# Artefatos de build (grandes / gerados)
+appimage/AppDir/
+appimage/wine-*/
+appimage/wine.tar.xz
+appimage/appimagetool
+appimage/runtime-x86_64
+appimage/*.AppImage
+appimage/*.zsync
+appimage/test/
+tools/
+
+# Lixo local
+*.log
+*.part
+__pycache__/

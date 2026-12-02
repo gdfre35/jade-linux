@@ -1,0 +1,689 @@
+#!/usr/bin/env bash
+# Project Jade MMO — launcher Linux (Wine + DXVK)
+# Pacote independente: nao altera o prefixo ~/.wine nem os arquivos do jogo.
+set -uo pipefail
+
+APP_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+JADE_HOME="${JADE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/project-jade}"
+CONFIG_DIR="${JADE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/jade}"
+CONFIG_FILE="$CONFIG_DIR/config"
+PREFIX="${JADE_WINEPREFIX:-$JADE_HOME/prefix}"
+LOGS="$JADE_HOME/logs"
+CACHE="$JADE_HOME/cache"
+MODS="$JADE_HOME/mods"
+DXVK_SRC="${JADE_DXVK_DIR:-$APP_DIR/dxvk}"
+BUNDLED_GAME="${JADE_BUNDLED_GAME:-}"
+WINE_BIN="${JADE_WINE:-wine}"
+WINEBOOT_BIN="${JADE_WINEBOOT:-}"
+RELEASE_FEED="${JADE_RELEASE_FEED:-https://origin.projectjademmo.com}"
+UPDATE_ROOT="${JADE_UPDATE_ROOT:-$PREFIX/drive_c/Project Jade/Game}"
+TOOLS_DIR="${JADE_TOOLS_DIR:-$APP_DIR/tools}"
+EXE_NAME="Project Jade MMO.exe"
+
+# Modo AppImage: o runtime exporta APPDIR. Ajusta os caminhos para o conteudo
+# embutido, preservando qualquer JADE_* que o usuario tenha definido.
+if [ -n "${APPDIR:-}" ]; then
+  DXVK_SRC="${JADE_DXVK_DIR:-$APPDIR/usr/share/jade/dxvk}"
+  BUNDLED_GAME="${JADE_BUNDLED_GAME:-$APPDIR/usr/share/jade/game}"
+  WINE_BIN="${JADE_WINE:-$APPDIR/usr/lib/wine/bin/wine}"
+  WINEBOOT_BIN="${JADE_WINEBOOT:-$(dirname -- "$WINE_BIN")/wineboot}"
+  TOOLS_DIR="${JADE_TOOLS_DIR:-$APPDIR/usr/share/jade/tools}"
+fi
+
+mkdir -p "$LOGS" "$CACHE" "$MODS" 2>/dev/null
+
+# ---------------------------------------------------------------- utilidades
+c_reset=""; c_bold=""; c_dim=""; c_grn=""; c_yel=""; c_red=""
+if [ -t 1 ]; then
+  c_reset=$'\e[0m'; c_bold=$'\e[1m'; c_dim=$'\e[2m'
+  c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_red=$'\e[31m'
+fi
+
+say()  { printf '%s\n' "$*"; }
+info() { printf '%s==>%s %s\n' "$c_bold" "$c_reset" "$*"; }
+warn() { printf '%saviso:%s %s\n' "$c_yel" "$c_reset" "$*" >&2; }
+die()  { printf '%serro:%s %s\n' "$c_red" "$c_reset" "$*" >&2; exit 1; }
+
+need_wine() {
+  command -v "$WINE_BIN" >/dev/null 2>&1 || [ -x "$WINE_BIN" ] \
+    || die "Wine nao encontrado (procurei '$WINE_BIN')."
+}
+
+wineboot_bin() {
+  if [ -n "$WINEBOOT_BIN" ] && [ -x "$WINEBOOT_BIN" ]; then
+    printf '%s\n' "$WINEBOOT_BIN"
+  elif [ -x "$(dirname -- "$WINE_BIN")/wineboot" ]; then
+    printf '%s\n' "$(dirname -- "$WINE_BIN")/wineboot"
+  else
+    printf 'wineboot\n'
+  fi
+}
+
+config_get() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$CONFIG_FILE" | tail -1
+}
+
+config_set() {
+  mkdir -p "$CONFIG_DIR"
+  touch "$CONFIG_FILE"
+  local tmp; tmp="$(mktemp)"
+  grep -v "^$1=" "$CONFIG_FILE" > "$tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  mv "$tmp" "$CONFIG_FILE"
+}
+
+version_of() {
+  local d="$1" v=""
+  [ -f "$d/version.txt" ] && v="$(tr -d '[:space:]' < "$d/version.txt")"
+  [ -n "$v" ] || v="$(basename -- "$d")"
+  printf '%s\n' "$v"
+}
+
+# Prefixo Wine: cria na primeira execucao.
+ensure_prefix() {
+  need_wine
+  if [ ! -f "$PREFIX/system.reg" ]; then
+    info "Criando prefixo Wine em $PREFIX"
+    mkdir -p "$PREFIX"
+    WINEARCH=win64 WINEPREFIX="$PREFIX" WINEDEBUG=-all \
+      WINEDLLOVERRIDES="mscoree,mshtml=" "$(wineboot_bin)" -u >/dev/null 2>&1 \
+      || die "falhou ao criar o prefixo Wine"
+    # O wineboot pode retornar antes de gravar system.reg; espera um instante.
+    local i
+    for i in $(seq 1 50); do
+      [ -f "$PREFIX/system.reg" ] && break
+      sleep 0.2
+    done
+    [ -f "$PREFIX/system.reg" ] || die "prefixo Wine incompleto em $PREFIX"
+  fi
+}
+
+# Instala DXVK (D3D11 -> Vulkan) dentro do prefixo, se ainda nao estiver.
+ensure_dxvk() {
+  local sys="$PREFIX/drive_c/windows/system32" need=0
+  [ -d "$sys" ] || die "prefixo Wine invalido: $PREFIX"
+  if [ ! -f "$sys/dxgi.dll" ] || [ ! -f "$sys/d3d11.dll" ]; then
+    need=1
+  elif [ "$(stat -c%s "$sys/d3d11.dll" 2>/dev/null || echo 0)" -lt 2000000 ]; then
+    need=1   # d3d11.dll da Wine tem ~470 KB; o da DXVK passa de 2 MB
+  fi
+  if [ "$need" = 1 ]; then
+    [ -d "$DXVK_SRC" ] || die "pasta dxvk/ ausente no pacote"
+    info "Instalando DXVK no prefixo"
+    cp -f "$DXVK_SRC"/*.dll "$sys"/ || die "falha ao copiar DXVK"
+  fi
+}
+
+dxvk_status() {
+  local f="$PREFIX/drive_c/windows/system32/d3d11.dll"
+  if [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -ge 2000000 ]; then
+    echo "DXVK"
+  elif [ -f "$f" ]; then
+    echo "wined3d"
+  else
+    echo "ausente"
+  fi
+}
+
+# ------------------------------------------------------------- atualizador
+# O jogo oficial publica o release mais novo em <feed>/latest:
+#   {"id":"<drive file id>","name":"v0.48.rar","hash":"<sha256>"}
+# O download vem do Google Drive e o RAR contem uma pasta com a versao.
+http_client() {
+  local c
+  if [ -n "${JADE_CURL:-}" ] && [ -x "${JADE_CURL}" ]; then
+    printf '%s\n' "$JADE_CURL"; return 0
+  fi
+  for c in "$TOOLS_DIR/curl" /usr/bin/curl /bin/curl; do
+    [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  c="$(command -v curl 2>/dev/null)" && { printf '%s\n' "$c"; return 0; }
+  c="$(command -v wget 2>/dev/null)" && { printf '%s\n' "$c"; return 0; }
+  return 1
+}
+
+http_get() {
+  local url="$1" c
+  c="$(http_client)" || die "curl/wget nao encontrado; nao consigo consultar atualizacoes"
+  case "$(basename -- "$c")" in
+    wget) "$c" -qO- --timeout=40 --tries=3 "$url" ;;
+    *)    "$c" -fsSL --retry 3 --connect-timeout 20 --max-time 120 "$url" ;;
+  esac
+}
+
+http_download() {
+  local url="$1" out="$2" c
+  c="$(http_client)" || die "curl/wget nao encontrado"
+  rm -f "$out.part"
+  case "$(basename -- "$c")" in
+    wget) "$c" -O "$out.part" --timeout=60 --tries=3 "$url" ;;
+    *)    "$c" -fL --retry 3 --retry-all-errors --connect-timeout 20 \
+             --progress-bar -o "$out.part" "$url" ;;
+  esac || { rm -f "$out.part"; return 1; }
+  mv -f "$out.part" "$out"
+}
+
+json_str() {
+  sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    openssl dgst -sha256 "$1" | sed 's/.*= //'
+  fi
+}
+
+version_norm() {
+  local v="$1"
+  v="${v%.rar}"
+  printf '%s\n' "$v"
+}
+
+# Retorna 0 se $1 for mais nova que $2 (comparacao estilo sort -V).
+version_gt() {
+  [ "$1" != "$2" ] || return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]
+}
+
+extractor_bin() {
+  local c
+  for c in "${JADE_EXTRACTOR:-}" "$TOOLS_DIR/7zz" "$TOOLS_DIR/7z" \
+           /usr/bin/7zz /usr/bin/7z /usr/bin/unrar /usr/bin/bsdtar; do
+    [ -n "$c" ] && [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  for c in 7zz 7z unrar bsdtar; do
+    command -v "$c" >/dev/null 2>&1 && { command -v "$c"; return 0; }
+  done
+  return 1
+}
+
+extract_archive() {
+  local archive="$1" dest="$2" x
+  x="$(extractor_bin)" || die "extrator RAR ausente (instale 7zip/unrar ou use o AppImage)"
+  case "$(basename -- "$x")" in
+    unrar)  "$x" x -o+ -y "$archive" "$dest/" >/dev/null ;;
+    bsdtar) "$x" -xf "$archive" -C "$dest" ;;
+    *)      "$x" x -y -bd -o"$dest" "$archive" >/dev/null ;;
+  esac
+}
+
+# Preenche _ni_dir/_ni_ver com a versao atualizada mais nova instalada no prefixo.
+newest_installed() {
+  _ni_dir=""; _ni_ver=""
+  [ -d "$UPDATE_ROOT" ] || return 1
+  local d v exe
+  while IFS= read -r exe; do
+    d="$(dirname -- "$exe")"
+    [ -f "$d/$EXE_NAME" ] || continue
+    v="$(version_of "$d")"
+    if [ -z "$_ni_dir" ] || version_gt "$v" "$_ni_ver"; then
+      _ni_dir="$d"; _ni_ver="$v"
+    fi
+  done < <(find "$UPDATE_ROOT" -maxdepth 3 -type f -name "$EXE_NAME" 2>/dev/null)
+  [ -n "$_ni_dir" ]
+}
+
+# Procura o jogo em locais conhecidos e devolve o diretorio da versao mais nova.
+resolve_game_dir() {
+  local forced="${1:-}" skip_cfg="${2:-0}"
+  if [ -n "$forced" ] && [ -f "$forced/$EXE_NAME" ]; then
+    printf '%s\n' "$forced"; return 0
+  fi
+  if [ -n "${JADE_GAME_DIR:-}" ] && [ -f "$JADE_GAME_DIR/$EXE_NAME" ]; then
+    printf '%s\n' "$JADE_GAME_DIR"; return 0
+  fi
+
+  local cfg="" candidates=() d
+  [ "$skip_cfg" = 1 ] || cfg="$(config_get GAME_DIR)"
+  # Instalacoes gravaveis (updates) tem prioridade natural pela versao.
+  for d in "$UPDATE_ROOT" "$HOME/.wine/drive_c/Project Jade/Game" \
+           "$HOME/Downloads" "$HOME/Music" "$HOME/Musicas" "$HOME/Músicas"; do
+    [ -d "$d" ] || continue
+    while IFS= read -r exe; do
+      candidates+=("$(dirname -- "$exe")")
+    done < <(find "$d" -maxdepth 5 -name "$EXE_NAME" -type f 2>/dev/null)
+  done
+  [ -d "$JADE_HOME/game" ] && [ -f "$JADE_HOME/game/$EXE_NAME" ] && candidates+=("$JADE_HOME/game")
+  [ -n "$cfg" ] && [ -f "$cfg/$EXE_NAME" ] && candidates+=("$cfg")
+  [ -n "$BUNDLED_GAME" ] && [ -f "$BUNDLED_GAME/$EXE_NAME" ] && candidates+=("$BUNDLED_GAME")
+  [ "${#candidates[@]}" -gt 0 ] || return 1
+
+  # Entre versoes iguais, prefere a instalacao gravavel do prefixo; o jogo
+  # embutido (somente-leitura) fica como fallback.
+  local best="" bestver="" bestpri=-1 ver pri
+  for d in "${candidates[@]}"; do
+    ver="$(version_of "$d")"
+    pri=0
+    [ -n "$cfg" ] && [ "$d" = "$cfg" ] && pri=1
+    case "$d" in "$UPDATE_ROOT"/*) pri=2 ;; esac
+    if [ -z "$best" ] || version_gt "$ver" "$bestver" \
+       || { [ "$ver" = "$bestver" ] && [ "$pri" -gt "$bestpri" ]; }; then
+      best="$d"; bestver="$ver"; bestpri="$pri"
+    fi
+  done
+  printf '%s\n' "$best"
+}
+
+screen_size() {
+  local s=""
+  if command -v xrandr >/dev/null 2>&1; then
+    s="$(xrandr --current 2>/dev/null | awk '/\*/ {print $1; exit}')"
+  fi
+  case "$s" in
+    [0-9]*x[0-9]*) printf '%s\n' "$s" ;;
+    *) printf '1280x720\n' ;;
+  esac
+}
+
+find_fps_mod() {
+  local p
+  for p in "$MODS/jade_unlock_fps.so" \
+           "$HOME/Downloads/jade-optimize-standalone/jade_unlock_fps.so" \
+           "$HOME/Downloads/jade-mod-som/jade_unlock_fps.so"; do
+    [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------- comandos
+cmd_play() {
+  local mode="${JADE_MODE:-borderless}" forced="" passthru=() mangohud="" dxvk_hud=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fullscreen) mode="fullscreen" ;;
+      --windowed)   mode="windowed" ;;
+      --borderless) mode="borderless" ;;
+      --hud|--mangohud) mangohud=1 ;;
+      --no-hud)     mangohud=0 ;;
+      --dxvk-hud)   dxvk_hud=1 ;;
+      --game)       shift; forced="${1:-}" ;;
+      --)           shift; passthru+=("$@"); break ;;
+      *)            passthru+=("$1") ;;
+    esac
+    shift
+  done
+
+  # MangoHud (o overlay que o Goverlay configura). Padrao "auto": liga se
+  # existir config do MangoHud/Goverlay; JADE_HUD=1/0 forca ligado/desligado.
+  local mh_choice="${mangohud:-${JADE_HUD:-auto}}" use_mh=0
+  case "$mh_choice" in
+    1|on|true|yes) use_mh=1 ;;
+    0|off|false|no) use_mh=0 ;;
+    *)
+      if [ -f "${MANGOHUD_CONFIGFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf}" ]; then
+        use_mh=1
+      fi
+      ;;
+  esac
+  [ "${MANGOHUD:-1}" = 0 ] && use_mh=0
+  [ "${DISABLE_MANGOHUD:-0}" = 1 ] && use_mh=0
+  if [ "$use_mh" = 1 ] && ! command -v mangohud >/dev/null 2>&1; then
+    warn "MangoHud nao instalado; overlay desativado (instale 'mangohud')"
+    use_mh=0
+  fi
+  [ "${JADE_DXVK_HUD:-0}" = 1 ] && dxvk_hud=1
+
+  local game; game="$(resolve_game_dir "$forced")" \
+    || die "nao encontrei '$EXE_NAME'. Rode 'jade update' para baixar a versao oficial ou use 'jade play --game /caminho/da/pasta'"
+  ensure_prefix
+  ensure_dxvk
+
+  local w h; w="$(screen_size)"; w="${w%x*}"; h="$(screen_size)"; h="${h#*x}"
+  local vargs=(-force-d3d11 -logFile "$LOGS/player.log")
+  case "$mode" in
+    fullscreen) vargs+=(-screen-fullscreen 1 -screen-width "$w" -screen-height "$h") ;;
+    windowed)   vargs+=(-screen-fullscreen 0 -screen-width 1280 -screen-height 720) ;;
+    *)          vargs+=(-screen-fullscreen 0 -popupwindow -screen-width "$w" -screen-height "$h") ;;
+  esac
+
+  export WINEPREFIX="$PREFIX"
+  export WINEDEBUG="-all"
+  export WINEDLLOVERRIDES="d3d8,d3d9,d3d10core,d3d11,dxgi=n,b"
+  export DXVK_STATE_CACHE=1
+  export DXVK_STATE_CACHE_PATH="$CACHE/dxvk"
+  export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
+  export DXVK_HUD=""
+  [ "$dxvk_hud" = 1 ] && export DXVK_HUD="fps,frametimes,gpuload"
+  export __GL_SHADER_DISK_CACHE=1
+  export __GL_SHADER_DISK_CACHE_PATH="$CACHE/nv"
+  export vblank_mode=0
+  export WINE_LARGE_ADDRESS_AWARE=1
+
+  local preloads=()
+  if [ "${JADE_FPS:-0}" = 1 ]; then
+    local m; m="$(find_fps_mod)" && preloads+=("$m")
+  fi
+  [ -n "${JADE_LD_PRELOAD:-}" ] && IFS=':' read -r -a _extra <<<"$JADE_LD_PRELOAD" && preloads+=("${_extra[@]}")
+  if [ "${#preloads[@]}" -gt 0 ]; then
+    local joined; joined="$(IFS=:; printf '%s' "${preloads[*]}")"
+    export LD_PRELOAD="$joined${LD_PRELOAD:+:$LD_PRELOAD}"
+    info "LD_PRELOAD: $joined"
+  fi
+
+  local launch=("$WINE_BIN" "$EXE_NAME" "${vargs[@]}" "${passthru[@]}")
+  command -v gamemoderun >/dev/null 2>&1 && [ "${JADE_GAMEMODE:-1}" = 1 ] && launch=(gamemoderun "${launch[@]}")
+  [ "$use_mh" = 1 ] && command -v mangohud >/dev/null 2>&1 && launch=(mangohud "${launch[@]}")
+  if command -v gamescope >/dev/null 2>&1 && [ "${JADE_GAMESCOPE:-0}" = 1 ]; then
+    launch=(gamescope -f -W "$w" -H "$h" -- "${launch[@]}")
+  fi
+
+  info "Jogo:   $game ($(version_of "$game"))"
+  info "Prefixo: $PREFIX  [$(dxvk_status)]"
+  info "Modo:   $mode ${w}x${h}"
+  if [ "$use_mh" = 1 ]; then
+    info "Overlay: MangoHud $(mangohud --version 2>/dev/null | head -1) (Goverlay)"
+  fi
+  say "${c_dim}log: $LOGS/player.log${c_reset}"
+  cd "$game" || die "nao consegui entrar em $game"
+  "${launch[@]}"
+  local rc=$?
+  [ "$rc" -ne 0 ] && warn "o jogo saiu com codigo $rc (veja $LOGS/player.log)"
+  return $rc
+}
+
+cmd_setup() {
+  local game
+  ensure_prefix
+  ensure_dxvk
+  if game="$(resolve_game_dir "" 1)"; then
+    config_set GAME_DIR "$game"
+    info "Jogo registrado: $game ($(version_of "$game"))"
+  else
+    warn "nao encontrei o jogo; rode 'jade play --game /caminho' depois"
+  fi
+  info "Prefixo pronto em $PREFIX [$(dxvk_status)]"
+}
+
+cmd_doctor() {
+  say "${c_bold}Project Jade — diagnóstico${c_reset}"
+  say "pacote:  $APP_DIR"
+  say "dados:   $JADE_HOME"
+  say "wine:    $("$WINE_BIN" --version 2>/dev/null || echo 'NAO ENCONTRADO')"
+  say "prefixo: $PREFIX"
+  if [ -f "$PREFIX/system.reg" ]; then
+    say "dxvk:    $(dxvk_status)"
+  else
+    say "dxvk:    prefixo ainda nao criado"
+  fi
+  local game
+  if game="$(resolve_game_dir)"; then
+    say "jogo:    $game ($(version_of "$game"))"
+  else
+    say "jogo:    NAO ENCONTRADO"
+  fi
+  say "updates: $UPDATE_ROOT"
+  if newest_installed; then
+    say "baixado: $_ni_ver ($_ni_dir)"
+  else
+    say "baixado: nenhuma versao extra (usa a embutida)"
+  fi
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    say "gpu:     $(vulkaninfo --summary 2>/dev/null | awk -F'= ' '/deviceName/{print $2; exit}')"
+  fi
+  for t in gamescope mangohud gamemoderun goverlay; do
+    say "$(printf '%-9s' "$t") $(command -v $t >/dev/null 2>&1 && echo ok || echo '-')"
+  done
+  local mhconf="${MANGOHUD_CONFIGFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf}"
+  if [ -f "$mhconf" ]; then
+    say "overlay:  $mhconf (Goverlay)"
+  else
+    say "overlay:  sem MangoHud.conf (abra o Goverlay para configurar)"
+  fi
+}
+
+cmd_import_settings() {
+  local src="${1:-$HOME/.wine}" tmp
+  ensure_prefix
+  tmp="$(mktemp --suffix=.reg)"
+  if WINEPREFIX="$src" WINEDEBUG=-all "$WINE_BIN" reg export 'HKCU\Software\Project Jade MMO' "$tmp" /y >/dev/null 2>&1; then
+    WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE_BIN" reg import "$tmp" >/dev/null 2>&1 \
+      && info "Preferências copiadas de $src"
+  else
+    warn "nao encontrei HKCU\\Software\\Project Jade MMO em $src"
+  fi
+  rm -f "$tmp"
+}
+
+cmd_update() {
+  local check=0 force=0 prune=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check|--verificar) check=1 ;;
+      --force|--forcar)    force=1 ;;
+      --prune|--limpar)    prune=1 ;;
+      -h|--help)
+        say "jade update [--check] [--force] [--prune]"
+        return 0 ;;
+      *) die "opcao desconhecida: $1" ;;
+    esac
+    shift
+  done
+
+  info "Consultando $RELEASE_FEED/latest"
+  local json id name hash ver
+  json="$(http_get "$RELEASE_FEED/latest")" \
+    || die "nao consegui consultar o servidor de atualizacoes"
+  id="$(printf '%s' "$json" | json_str id)"
+  name="$(printf '%s' "$json" | json_str name)"
+  hash="$(printf '%s' "$json" | json_str hash)"
+  [ -n "$id" ] && [ -n "$name" ] || die "resposta inesperada do servidor: $json"
+  [ -n "$hash" ] || die "o release mais novo nao tem SHA-256; atualizacao cancelada"
+  ver="$(version_norm "$name")"
+
+  say "Disponivel: $ver  ($name)"
+  say "Drive ID:   $id"
+  say "SHA-256:    $hash"
+
+  local cur_game="" cur_ver=""
+  if cur_game="$(resolve_game_dir "" 1)"; then
+    cur_ver="$(version_of "$cur_game")"
+    say "Atual:      $cur_ver  ($cur_game)"
+  else
+    say "Atual:      nenhuma instalacao encontrada"
+  fi
+
+  if [ "$check" = 1 ]; then
+    if [ -n "$cur_ver" ] && ! version_gt "$ver" "$cur_ver"; then
+      info "Voce ja esta na versao mais nova ($cur_ver)."
+    else
+      info "Atualizacao disponivel: ${cur_ver:-nenhuma} -> $ver"
+      say "Rode 'jade update' para instalar."
+    fi
+    return 0
+  fi
+
+  if [ -n "$cur_ver" ] && ! version_gt "$ver" "$cur_ver" && [ "$force" != 1 ]; then
+    info "Ja esta atualizado ($cur_ver). Use --force para reinstalar."
+    [ -n "$cur_game" ] && config_set GAME_DIR "$cur_game"
+    return 0
+  fi
+
+  # A partir daqui vamos gravar no prefixo.
+  ensure_prefix
+  mkdir -p "$UPDATE_ROOT" "$CACHE/updates"
+
+  local archive="$CACHE/updates/$name" got
+  mkdir -p "$(dirname -- "$archive")"
+  if [ -f "$archive" ] && [ "$(sha256_of "$archive")" = "$hash" ]; then
+    info "Usando download em cache: $archive"
+  else
+    rm -f "$archive"
+    info "Baixando $name ($(printf '%s' "$id" | cut -c1-12)...)"
+    http_download "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t" "$archive" \
+      || http_download "https://drive.google.com/uc?export=download&id=$id&confirm=t" "$archive" \
+      || die "falha ao baixar o jogo"
+  fi
+
+  got="$(sha256_of "$archive")"
+  if [ "$got" != "$hash" ]; then
+    rm -f "$archive"
+    die "SHA-256 nao confere (esperado $hash, obtido $got); download descartado"
+  fi
+  info "Download verificado: $(du -h "$archive" | cut -f1)"
+
+  local staging="$UPDATE_ROOT/.staging-$ver-$$" gdir gver target old
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  info "Extraindo $name"
+  extract_archive "$archive" "$staging" || { rm -rf "$staging"; die "falha ao extrair o RAR"; }
+
+  gdir="$(find "$staging" -maxdepth 3 -type f -name "$EXE_NAME" 2>/dev/null | head -1)"
+  [ -n "$gdir" ] && gdir="$(dirname -- "$gdir")"
+  [ -n "$gdir" ] || { rm -rf "$staging"; die "o RAR nao contem '$EXE_NAME'"; }
+  gver="$(version_of "$gdir")"
+  if [ "$gver" != "$ver" ]; then
+    warn "o RAR diz $gver, mas o servidor anunciou $ver"
+    ver="$gver"
+  fi
+
+  target="$UPDATE_ROOT/$ver"
+  if [ -e "$target" ]; then
+    old="$UPDATE_ROOT/.old-$ver-$$"
+    rm -rf "$old"
+    mv "$target" "$old" || { rm -rf "$staging"; die "nao consegui substituir $target"; }
+    if ! mv "$gdir" "$target"; then
+      mv "$old" "$target" 2>/dev/null || true
+      rm -rf "$staging"
+      die "falha ao instalar em $target (versao anterior restaurada)"
+    fi
+    rm -rf "$old"
+  else
+    mv "$gdir" "$target" || { rm -rf "$staging"; die "falha ao instalar em $target"; }
+  fi
+  rm -rf "$staging"
+
+  printf '{"version":"%s","name":"%s","id":"%s","sha256":"%s","installedAt":"%s","gameDir":"%s"}\n' \
+    "$ver" "$name" "$id" "$hash" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$target" \
+    > "$target/.jade-update.json"
+  config_set GAME_DIR "$target"
+
+  if [ "$prune" = 1 ]; then
+    local d exe
+    while IFS= read -r exe; do
+      d="$(dirname -- "$exe")"
+      [ "$d" = "$target" ] && continue
+      [ -f "$d/$EXE_NAME" ] || continue
+      info "Removendo versao antiga: $d"
+      rm -rf "$d"
+    done < <(find "$UPDATE_ROOT" -mindepth 1 -maxdepth 2 -type f -name "$EXE_NAME" 2>/dev/null)
+  fi
+
+  info "Atualizado para $ver em $target"
+  info "Inicie com: jade play"
+}
+
+# Executa o launcher oficial (.NET) dentro do prefixo, quando ele existir.
+# O updater nativo acima nao depende dele; isto e para quem prefere a UI oficial.
+cmd_launcher() {
+  local dir="${JADE_LAUNCHER_DIR:-}" d
+  if [ -z "$dir" ]; then
+    for d in "${APPDIR:+$APPDIR/usr/share/jade/launcher/current}" \
+             "$JADE_HOME/launcher/current" "$APP_DIR/launcher/current" \
+             "/run/media/$USER/Steam/Project Jade/Launcher/current" \
+             "$PREFIX/drive_c/Project Jade/Launcher/current" \
+             "$HOME/.wine/drive_c/Project Jade/Launcher/current"; do
+      [ -n "$d" ] && [ -f "$d/JadeLauncher.exe" ] && { dir="$d"; break; }
+    done
+  fi
+  [ -n "$dir" ] && [ -f "$dir/JadeLauncher.exe" ] \
+    || die "launcher oficial nao encontrado. Use 'jade update' (nativo) ou defina JADE_LAUNCHER_DIR"
+
+  # Dentro do AppImage o conteudo e somente leitura; copia uma vez para o prefixo.
+  case "$dir" in
+    */AppDir/*|/tmp/.mount_*|/run/user/*/appimage*)
+      local dest="$JADE_HOME/launcher/current"
+      if [ ! -f "$dest/JadeLauncher.exe" ]; then
+        info "Copiando launcher oficial para $dest"
+        mkdir -p "$dest"
+        cp -a "$dir/." "$dest/"
+      fi
+      dir="$dest" ;;
+  esac
+
+  ensure_prefix
+  ensure_dxvk
+  if [ -z "${JADE_DRIVE_API_KEY:-}" ]; then
+    local k; k="$(config_get DRIVE_API_KEY)"
+    [ -n "$k" ] && export JADE_DRIVE_API_KEY="$k"
+  fi
+  export WINEPREFIX="$PREFIX" WINEDEBUG="-all"
+  # O launcher inicia o jogo como processo filho: repassa o DXVK para ele.
+  export WINEDLLOVERRIDES="d3d8,d3d9,d3d10core,d3d11,dxgi=n,b"
+  export DXVK_STATE_CACHE=1 DXVK_STATE_CACHE_PATH="$CACHE/dxvk"
+  export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
+  export __GL_SHADER_DISK_CACHE=1
+  export __GL_SHADER_DISK_CACHE_PATH="$CACHE/nv"
+  export vblank_mode=0 WINE_LARGE_ADDRESS_AWARE=1
+  info "Launcher oficial: $dir"
+  cd "$dir" || die "nao consegui entrar em $dir"
+  "$WINE_BIN" JadeLauncher.exe "$@"
+}
+
+cmd_uninstall() {
+  local purge="${1:-}"
+  if [ "${JADE_APPIMAGE:-0}" = 1 ]; then
+    rm -rf "$CONFIG_DIR"
+    if [ "$purge" = "--purge" ]; then
+      rm -rf "$JADE_HOME"
+      info "prefixo e dados removidos: $JADE_HOME"
+    else
+      info "config removida (prefixo mantido em $JADE_HOME)"
+    fi
+    return 0
+  fi
+  rm -f "$HOME/.local/bin/jade"
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/project-jade.desktop"
+  rm -rf "$CONFIG_DIR"
+  if [ "$purge" = "--purge" ]; then
+    rm -rf "$JADE_HOME"
+    info "prefixo e dados removidos: $JADE_HOME"
+  else
+    info "atalhos e config removidos (prefixo mantido em $JADE_HOME)"
+  fi
+}
+
+cmd_help() {
+  cat <<EOF
+${c_bold}Project Jade MMO — Linux${c_reset} (Wine + DXVK)
+
+  jade play [opções]        inicia o jogo
+      --fullscreen          tela cheia real
+      --windowed            janela 1280x720
+      --borderless          (padrão) janela sem borda no tamanho da tela
+      --hud, --mangohud     overlay MangoHud (usa o config do Goverlay)
+      --no-hud              desativa o overlay
+      --dxvk-hud            HUD do DXVK (fps/frametimes/gpuload)
+      --game DIR            pasta que contém "Project Jade MMO.exe"
+      -- ARGS...            repassa argumentos pro jogo
+
+  jade doctor               mostra Wine, DXVK, GPU e onde está o jogo
+  jade setup                cria prefixo + instala DXVK + registra o jogo
+  jade update [--check]     baixa e instala a versão mais nova (update nativo)
+      --check               só verifica, sem baixar
+      --force               reinstala a mesma versão
+      --prune               apaga versões antigas depois de atualizar
+  jade launcher             abre o launcher oficial .NET (se instalado)
+  jade import-settings [P]  copia preferências de outro prefixo (padrão: ~/.wine)
+  jade uninstall [--purge]  remove atalhos/config (--purge apaga o prefixo)
+
+Variáveis: JADE_HUD=1|0 (MangoHud/Goverlay, padrão auto), JADE_DXVK_HUD=1,
+           JADE_GAMESCOPE=1, JADE_GAME_DIR=..., JADE_WINEPREFIX=...,
+           JADE_LD_PRELOAD=..., MANGOHUD_CONFIGFILE=...,
+           JADE_UPDATE_ROOT=..., JADE_RELEASE_FEED=..., JADE_DRIVE_API_KEY=...
+EOF
+}
+
+case "${1:-help}" in
+  play)            shift; cmd_play "$@" ;;
+  setup)           shift; cmd_setup "$@" ;;
+  doctor|diag)     shift; cmd_doctor "$@" ;;
+  import-settings) shift; cmd_import_settings "$@" ;;
+  update)          shift; cmd_update "$@" ;;
+  launcher)        shift; cmd_launcher "$@" ;;
+  uninstall)       shift; cmd_uninstall "$@" ;;
+  help|-h|--help)  cmd_help ;;
+  *)               cmd_help; exit 2 ;;
+esac
