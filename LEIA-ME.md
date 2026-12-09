@@ -12,22 +12,22 @@ em um prefixo próprio (não mexe no `~/.wine` nem nos arquivos do jogo).
 
 ## AppImage (recomendado)
 
-O arquivo `Project_Jade_MMO-v0.48-x86_64.AppImage` é um pacote único com
+O arquivo `Project_Jade_MMO-x86_64.AppImage` é um pacote único com
 **Wine 11.23 + DXVK 3.2 + o jogo v0.48**. Não precisa instalar Wine nem
 `libfuse2` no sistema. Na primeira execução ele cria um prefixo próprio em
 `~/.local/share/project-jade-appimage/`.
 
 ```bash
-chmod +x Project_Jade_MMO-v0.48-x86_64.AppImage
-./Project_Jade_MMO-v0.48-x86_64.AppImage              # joga
-./Project_Jade_MMO-v0.48-x86_64.AppImage --doctor     # diagnóstico
-./Project_Jade_MMO-v0.48-x86_64.AppImage update       # atualiza o jogo
-./Project_Jade_MMO-v0.48-x86_64.AppImage update --check
+chmod +x Project_Jade_MMO-x86_64.AppImage
+./Project_Jade_MMO-x86_64.AppImage              # joga
+./Project_Jade_MMO-x86_64.AppImage --doctor     # diagnóstico
+./Project_Jade_MMO-x86_64.AppImage update       # atualiza o jogo
+./Project_Jade_MMO-x86_64.AppImage update --check
 ```
 
 O AppImage também aceita os mesmos comandos do `jade`:
 `play`, `setup`, `doctor`, `update`, `launcher`, `uninstall`, `help`.
-Para extrair sem FUSE: `./Project_Jade_MMO-v0.48-x86_64.AppImage --appimage-extract-and-run`.
+Para extrair sem FUSE: `./Project_Jade_MMO-x86_64.AppImage --appimage-extract-and-run`.
 
 ### Atualizações sem baixar outro AppImage
 

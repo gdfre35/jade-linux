@@ -3,8 +3,8 @@
 Pacote Linux para rodar o build oficial Windows do **Project Jade MMO** com
 Wine + DXVK, em um prefixo isolado, sem instalar nada no sistema.
 
-- **AppImage completo:** `Project_Jade_MMO-v0.48-x86_64.AppImage` (jogo embutido).
-- **AppImage leve:** `Project_Jade_MMO-launcher-v0.48-x86_64.AppImage` (baixa o
+- **AppImage completo:** `Project_Jade_MMO-x86_64.AppImage` (jogo embutido).
+- **AppImage leve:** `Project_Jade_MMO-launcher-x86_64.AppImage` (baixa o
   jogo na primeira atualização).
 - **Update nativo:** `jade update` usa o canal oficial
   (`origin.projectjademmo.com/latest` + Google Drive), confere SHA-256 e instala
@@ -20,11 +20,11 @@ Baixe o `.AppImage` na página de [Releases](https://github.com/gdfre35/jade-lin
 Requisitos: Linux x86_64 com driver/GPU Vulkan funcionando (`vulkaninfo`). Não precisa instalar Wine nem `libfuse2`.
 
 ```bash
-chmod +x Project_Jade_MMO-v0.48-x86_64.AppImage
-./Project_Jade_MMO-v0.48-x86_64.AppImage              # joga
-./Project_Jade_MMO-v0.48-x86_64.AppImage --doctor     # diagnóstico
-./Project_Jade_MMO-v0.48-x86_64.AppImage update       # atualiza o jogo
-./Project_Jade_MMO-v0.48-x86_64.AppImage update --check
+chmod +x Project_Jade_MMO-x86_64.AppImage
+./Project_Jade_MMO-x86_64.AppImage              # joga
+./Project_Jade_MMO-x86_64.AppImage --doctor     # diagnóstico
+./Project_Jade_MMO-x86_64.AppImage update       # atualiza o jogo
+./Project_Jade_MMO-x86_64.AppImage update --check
 ```
 
 Comandos aceitos (os mesmos do `jade`): `play`, `setup`, `doctor`, `update`, `launcher`, `uninstall`, `help`.
@@ -32,7 +32,7 @@ Comandos aceitos (os mesmos do `jade`): `play`, `setup`, `doctor`, `update`, `la
 Na primeira execução ele cria um prefixo próprio em `~/.local/share/project-jade-appimage/`.
 O jogo embutido fica montado somente-leitura; versões baixadas pelo `update` ficam no prefixo e têm prioridade.
 
-Para extrair sem FUSE: `./Project_Jade_MMO-v0.48-x86_64.AppImage --appimage-extract-and-run`.
+Para extrair sem FUSE: `./Project_Jade_MMO-x86_64.AppImage --appimage-extract-and-run`.
 
 Leia **[LEIA-ME.md](LEIA-ME.md)** para instruções completas, variáveis de
 ambiente e solução de problemas.
