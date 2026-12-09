@@ -11,6 +11,29 @@ Wine + DXVK, em um prefixo isolado, sem instalar nada no sistema.
   a versão nova dentro do prefixo — sem precisar baixar outro AppImage.
 - **Goverlay/MangoHud:** detectado automaticamente; use `jade play --hud`.
 
+## Download (AppImage)
+
+Baixe o `.AppImage` na página de [Releases](https://github.com/gdfre35/jade-linux/releases) deste repositório.
+
+## Como usar o AppImage
+
+Requisitos: Linux x86_64 com driver/GPU Vulkan funcionando (`vulkaninfo`). Não precisa instalar Wine nem `libfuse2`.
+
+```bash
+chmod +x Project_Jade_MMO-v0.48-x86_64.AppImage
+./Project_Jade_MMO-v0.48-x86_64.AppImage              # joga
+./Project_Jade_MMO-v0.48-x86_64.AppImage --doctor     # diagnóstico
+./Project_Jade_MMO-v0.48-x86_64.AppImage update       # atualiza o jogo
+./Project_Jade_MMO-v0.48-x86_64.AppImage update --check
+```
+
+Comandos aceitos (os mesmos do `jade`): `play`, `setup`, `doctor`, `update`, `launcher`, `uninstall`, `help`.
+
+Na primeira execução ele cria um prefixo próprio em `~/.local/share/project-jade-appimage/`.
+O jogo embutido fica montado somente-leitura; versões baixadas pelo `update` ficam no prefixo e têm prioridade.
+
+Para extrair sem FUSE: `./Project_Jade_MMO-v0.48-x86_64.AppImage --appimage-extract-and-run`.
+
 Leia **[LEIA-ME.md](LEIA-ME.md)** para instruções completas, variáveis de
 ambiente e solução de problemas.
 
