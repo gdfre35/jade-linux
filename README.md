@@ -37,15 +37,7 @@ Para extrair sem FUSE: `./Project_Jade_MMO-x86_64.AppImage --appimage-extract-an
 Leia **[LEIA-ME.md](LEIA-ME.md)** para instruções completas, variáveis de
 ambiente e solução de problemas.
 
-## Build
 
-```bash
-# AppImage completo (precisa de uma pasta do jogo)
-JADE_GAME_DIR="$HOME/Músicas/v0.48" ./appimage/build-appimage.sh
-
-# AppImage leve (só launcher + updater; baixa o jogo no primeiro uso)
-JADE_SKIP_GAME=1 VERSION=v0.48 ./appimage/build-appimage.sh
-```
 
 O script baixa Wine portátil, DXVK, 7-Zip e curl estático na primeira execução.
 Os binários e AppImages gerados não são versionados (veja `.gitignore`).
